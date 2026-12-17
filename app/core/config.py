@@ -93,6 +93,14 @@ class Settings(BaseSettings):
     PESAPAL_IPN_URL: str = ""
     PESAPAL_CALLBACK_URL: str = ""
 
+    # ── MarzPay (Primary Mobile Money Collections & Disbursements) ─────────────
+    MARZPAY_BASE_URL: str = "https://wallet.wearemarz.com/api/v1" 
+    MARZPAY_API_KEY: str = ""
+    MARZPAY_API_SECRET: str = ""
+    MARZPAY_WEBHOOK_SECRET: str = ""
+    MARZPAY_CALLBACK_URL: str = ""  # e.g. https://otuuse.com
+
+
     # ── SMS ────────────────────────────────────────────────────────────────────
     SMS_PROVIDER: str = "africastalking"
     AFRICASTALKING_USERNAME: str = ""

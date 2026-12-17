@@ -598,7 +598,7 @@ async def upload_driver_document(
 
 # ────────────────────────────────────────────────────────────────────────────────
 """
-app/api/routes/payments.py - Wallet and PesaPal endpoints
+app/api/routes/payments.py - Wallet and MarzPay endpoints
 """
 from typing import Annotated
 
@@ -606,57 +606,60 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import get_current_user, get_current_passenger, get_current_driver
+from app.api.dependencies import get_current_user, get_current_driver
 from app.db.session import get_db
 from app.models.models import User
-from app.services.payment import payment_service
+from app.services.payment import payment_service, PaymentError
 
 payments_router = APIRouter(prefix="/payments", tags=["Payments"])
 
 
 class TopupBody(BaseModel):
     amount_ugx: int = Field(..., ge=1000, le=5000000)
+    phone_number: str | None = None
 
 
 class WithdrawBody(BaseModel):
-    amount_ugx: int = Field(..., ge=5000)
-    phone_number: str
+    amount_ugx: int = Field(..., ge=5000, le=5000000)
+    phone_number: str | None = None
 
 
 @payments_router.post("/topup/initiate")
 async def initiate_topup(
     body: TopupBody,
-    current_user: Annotated[User, Depends(get_current_passenger)],
+    current_user: Annotated[User, Depends(get_current_user)],
     db: AsyncSession = Depends(get_db),
 ):
-    """Initiate wallet top-up. Returns PesaPal redirect URL."""
-    result = await payment_service.initiate_wallet_topup(
-        user=current_user,
-        amount_ugx=body.amount_ugx,
-        db=db,
-    )
-    return result
+    """Initiate mobile money wallet top-up via MarzPay USSD push."""
+    try:
+        return await payment_service.initiate_wallet_topup(
+            user=current_user,
+            amount_ugx=body.amount_ugx,
+            phone_number=body.phone_number,
+            db=db,
+        )
+    except PaymentError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
-@payments_router.get("/pesapal/ipn")
-async def pesapal_ipn(
-    OrderTrackingId: str,
-    OrderMerchantReference: str,
-    OrderNotificationType: str,
+@payments_router.post("/marzpay/webhook")
+async def marzpay_webhook(
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    """
-    PesaPal IPN callback endpoint.
-    PesaPal calls this after payment is completed.
-    Must respond with 200 quickly - do heavy processing async.
-    """
-    success = await payment_service.process_ipn_callback(
-        order_tracking_id=OrderTrackingId,
-        order_merchant_reference=OrderMerchantReference,
-        db=db,
-    )
-    # PesaPal requires this exact response format
-    return {"orderNotificationType": OrderNotificationType, "orderTrackingId": OrderTrackingId, "orderMerchantReference": OrderMerchantReference, "status": 200}
+    """MarzPay webhook callback endpoint for collections & disbursements."""
+    raw_body = await request.body()
+    signature = request.headers.get("X-MarzPay-Signature")
+
+    if not payment_service.verify_webhook_signature(raw_body, signature):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+    payload = await request.json()
+    try:
+        result = await payment_service.process_webhook_event(payload=payload, db=db)
+        return {"received": True, **result}
+    except PaymentError as e:
+        raise HTTPException(status_code=502, detail=str(e))
 
 
 @payments_router.get("/wallet/balance")
@@ -673,13 +676,16 @@ async def withdraw(
     db: AsyncSession = Depends(get_db),
 ):
     """Driver withdraws earnings to mobile money."""
-    result = await payment_service.initiate_driver_withdrawal(
-        driver=current_user,
-        amount_ugx=body.amount_ugx,
-        phone_number=body.phone_number,
-        db=db,
-    )
-    return result
+    phone = body.phone_number or current_user.phone_number
+    try:
+        return await payment_service.initiate_driver_withdrawal(
+            driver=current_user,
+            amount_ugx=body.amount_ugx,
+            phone_number=phone,
+            db=db,
+        )
+    except PaymentError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @payments_router.get("/transactions")
@@ -717,11 +723,12 @@ async def get_transactions(
 
 
 class DriverTopupBody(BaseModel):
-    amount_ugx: int
+    amount_ugx: int = Field(..., ge=1000, le=5000000)
+    phone_number: str | None = None
 
 
 class DriverWithdrawBody(BaseModel):
-    amount_ugx: int
+    amount_ugx: int = Field(..., ge=5000, le=5000000)
     phone_number: str | None = None
 
 
@@ -731,14 +738,16 @@ async def driver_wallet_topup(
     current_user: Annotated[User, Depends(get_current_driver)],
     db: AsyncSession = Depends(get_db),
 ):
-    """Driver initiates wallet top-up via PesaPal."""
-    from app.services.payment import payment_service
-    result = await payment_service.initiate_wallet_topup(
-        user=current_user,
-        amount_ugx=body.amount_ugx,
-        db=db,
-    )
-    return result
+    """Driver initiates wallet top-up via MarzPay."""
+    try:
+        return await payment_service.initiate_wallet_topup(
+            user=current_user,
+            amount_ugx=body.amount_ugx,
+            phone_number=body.phone_number,
+            db=db,
+        )
+    except PaymentError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @driver_router.post("/wallet/withdraw")
@@ -748,12 +757,13 @@ async def driver_wallet_withdraw(
     db: AsyncSession = Depends(get_db),
 ):
     """Driver withdraws earnings to their mobile money number."""
-    from app.services.payment import payment_service
     phone = body.phone_number or current_user.phone_number
-    result = await payment_service.initiate_driver_withdrawal(
-        driver=current_user,
-        amount_ugx=body.amount_ugx,
-        phone_number=phone,
-        db=db,
-    )
-    return result
+    try:
+        return await payment_service.initiate_driver_withdrawal(
+            driver=current_user,
+            amount_ugx=body.amount_ugx,
+            phone_number=phone,
+            db=db,
+        )
+    except PaymentError as e:
+        raise HTTPException(status_code=400, detail=str(e))

@@ -1,3 +1,4 @@
+
 """
 app/main.py
 -----------
@@ -50,14 +51,8 @@ async def lifespan(app: FastAPI):
     # Initialize Firebase for push notifications
     init_firebase()
 
-    # Register PesaPal IPN URL (idempotent)
-    if settings.PESAPAL_CONSUMER_KEY:
-        try:
-            from app.services.payment import payment_service
-            ipn_id = await payment_service.register_ipn()
-            logger.info("pesapal_ipn_ready", ipn_id=ipn_id)
-        except Exception as e:
-            logger.warning("pesapal_ipn_registration_failed", error=str(e))
+    if settings.MARZPAY_API_KEY:
+        logger.info("marzpay_configured", base_url=settings.MARZPAY_BASE_URL)
 
     logger.info("app_started")
     yield
