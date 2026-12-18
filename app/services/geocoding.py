@@ -2,17 +2,20 @@
 app/services/geocoding.py
 --------------------------
 Geocoding and reverse geocoding using Nominatim (OpenStreetMap).
-Converts location names to GPS coordinates and back.
 
-Design decisions:
-- Results are cached in Redis to reduce API calls and respect Nominatim's
-  usage policy (max 1 request/second).
-- All searches are biased toward the Kabale region bounding box.
-- Falls back gracefully if Nominatim cannot resolve a location.
+Features:
+- Redis caching.
+- Kabale-region search preference.
+- Nominatim request throttling.
+- Graceful Redis failure handling.
+- Safe reverse-geocoding fallbacks.
 """
 
-import json
+import asyncio
 import hashlib
+import json
+import math
+import time
 from typing import Optional
 
 import httpx
@@ -23,31 +26,41 @@ from app.services.cache import get_redis
 
 logger = get_logger(__name__)
 
-# Bounding box for Kabale District, Uganda (prevents ambiguous results)
-# Format: min_lon, min_lat, max_lon, max_lat
-KABALE_BBOX = "29.85,-1.40,30.10,-0.90"
+# Nominatim viewbox: left, top, right, bottom.
+KABALE_BBOX = "29.85,-0.90,30.10,-1.40"
+
 KABALE_CENTER_LAT = -1.2492
 KABALE_CENTER_LON = 29.9847
 
-# Cache TTL for geocoded results (24 hours - places don't move)
 GEOCODE_CACHE_TTL = 86400
+REVERSE_GEOCODE_CACHE_TTL = 86400
+
+REQUEST_TIMEOUT = 10.0
+MIN_REQUEST_INTERVAL = 1.0
 
 
 class GeocodingError(Exception):
-    pass
+    """Raised when the geocoding service cannot complete a request."""
 
 
 class Coordinates:
-    """Simple value object for a GPS coordinate pair."""
+    """Simple value object representing GPS coordinates."""
 
-    def __init__(self, latitude: float, longitude: float, display_name: str = ""):
-        self.latitude = latitude
-        self.longitude = longitude
+    def __init__(
+        self,
+        latitude: float,
+        longitude: float,
+        display_name: str = "",
+    ):
+        self.latitude = float(latitude)
+        self.longitude = float(longitude)
         self.display_name = display_name
 
     def to_wkt(self) -> str:
-        """Return as WKT Point string for PostGIS insertion."""
-        return f"SRID=4326;POINT({self.longitude} {self.latitude})"
+        return (
+            f"SRID=4326;"
+            f"POINT({self.longitude} {self.latitude})"
+        )
 
     def to_dict(self) -> dict:
         return {
@@ -57,133 +70,327 @@ class Coordinates:
         }
 
     def __repr__(self):
-        return f"Coordinates(lat={self.latitude}, lon={self.longitude})"
+        return (
+            f"Coordinates(lat={self.latitude}, "
+            f"lon={self.longitude})"
+        )
 
 
 class GeocodingService:
-    """
-    Wraps Nominatim API with caching and Kabale-region bias.
-    Use as a singleton - instantiated once in app startup.
-    """
+    """Nominatim geocoding service with Redis caching."""
 
     def __init__(self):
-        self.base_url = settings.NOMINATIM_BASE_URL
+        self.base_url = settings.NOMINATIM_BASE_URL.rstrip("/")
+
         self.headers = {
             "User-Agent": settings.NOMINATIM_USER_AGENT,
             "Accept-Language": "en",
         }
 
+        self._request_lock = asyncio.Lock()
+        self._last_request_at = 0.0
+
+    @staticmethod
+    def _valid_coordinates(latitude: float, longitude: float) -> bool:
+        return (
+            math.isfinite(latitude)
+            and math.isfinite(longitude)
+            and -90 <= latitude <= 90
+            and -180 <= longitude <= 180
+        )
+
+    @staticmethod
+    def _decode_cache_value(value) -> Optional[str]:
+        if value is None:
+            return None
+
+        if isinstance(value, bytes):
+            return value.decode("utf-8")
+
+        return str(value)
+
     def _cache_key(self, query: str) -> str:
-        normalized = query.lower().strip()
-        return f"geocode:{hashlib.md5(normalized.encode()).hexdigest()}"
+        normalized = " ".join(query.lower().strip().split())
+        digest = hashlib.sha256(
+            normalized.encode("utf-8")
+        ).hexdigest()
 
-    async def geocode(self, location_name: str) -> Optional[Coordinates]:
-        """
-        Convert a location name to GPS coordinates.
-        Returns None if the location cannot be resolved.
+        return f"geocode:{digest}"
 
-        Example:
-            coords = await geocoding.geocode("Kabale University")
-            # Coordinates(lat=-1.2492, lon=29.9847)
-        """
-        cache_key = self._cache_key(location_name)
-        redis = await get_redis()
+    async def _get_cached(self, key: str) -> Optional[str]:
+        try:
+            redis = await get_redis()
+            cached = await redis.get(key)
+            return self._decode_cache_value(cached)
 
-        # Try cache first
-        cached = await redis.get(cache_key)
-        if cached:
-            data = json.loads(cached)
-            logger.debug("geocode_cache_hit", query=location_name)
-            return Coordinates(
-                latitude=data["latitude"],
-                longitude=data["longitude"],
-                display_name=data["display_name"],
+        except Exception as exc:
+            logger.warning(
+                "geocode_cache_read_failed",
+                key=key,
+                error=str(exc),
+            )
+            return None
+
+    async def _set_cached(
+        self,
+        key: str,
+        value: str,
+        ttl: int,
+    ) -> None:
+        try:
+            redis = await get_redis()
+            await redis.setex(key, ttl, value)
+
+        except Exception as exc:
+            logger.warning(
+                "geocode_cache_write_failed",
+                key=key,
+                error=str(exc),
             )
 
-        # Query Nominatim
+    async def _throttle_request(self) -> None:
+        async with self._request_lock:
+            elapsed = time.monotonic() - self._last_request_at
+            remaining = MIN_REQUEST_INTERVAL - elapsed
+
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
+            self._last_request_at = time.monotonic()
+
+    async def _request_nominatim(
+        self,
+        endpoint: str,
+        params: dict,
+    ):
+        await self._throttle_request()
+
+        async with httpx.AsyncClient(
+            timeout=REQUEST_TIMEOUT,
+            headers=self.headers,
+        ) as client:
+            response = await client.get(
+                f"{self.base_url}/{endpoint}",
+                params=params,
+            )
+
+            response.raise_for_status()
+            return response.json()
+
+    async def geocode(
+        self,
+        location_name: str,
+    ) -> Optional[Coordinates]:
+        """
+        Convert a location name into GPS coordinates.
+
+        Returns None when no matching location is found.
+        Raises GeocodingError when Nominatim is unavailable.
+        """
+
+        if not location_name or not location_name.strip():
+            return None
+
+        location_name = location_name.strip()
+        cache_key = self._cache_key(location_name)
+
+        cached = await self._get_cached(cache_key)
+
+        if cached:
+            try:
+                data = json.loads(cached)
+
+                latitude = float(data["latitude"])
+                longitude = float(data["longitude"])
+
+                if self._valid_coordinates(latitude, longitude):
+                    logger.debug(
+                        "geocode_cache_hit",
+                        query=location_name,
+                    )
+
+                    return Coordinates(
+                        latitude=latitude,
+                        longitude=longitude,
+                        display_name=data.get(
+                            "display_name",
+                            location_name,
+                        ),
+                    )
+
+            except (
+                ValueError,
+                TypeError,
+                KeyError,
+                json.JSONDecodeError,
+            ):
+                logger.warning(
+                    "geocode_invalid_cache_entry",
+                    query=location_name,
+                )
+
         params = {
             "q": f"{location_name}, Kabale, Uganda",
             "format": "json",
             "limit": 1,
             "viewbox": KABALE_BBOX,
-            "bounded": 0,           # 0 = prefer but don't restrict to bbox
+            "bounded": 0,
             "countrycodes": "ug",
         }
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.get(
-                    f"{self.base_url}/search",
-                    params=params,
-                    headers=self.headers,
+            results = await self._request_nominatim(
+                "search",
+                params,
+            )
+
+            if not isinstance(results, list):
+                raise GeocodingError(
+                    "Nominatim returned an unexpected search response."
                 )
-                response.raise_for_status()
-                results = response.json()
 
             if not results:
-                logger.warning("geocode_no_results", query=location_name)
+                logger.warning(
+                    "geocode_no_results",
+                    query=location_name,
+                )
                 return None
 
             result = results[0]
+
+            latitude = float(result["lat"])
+            longitude = float(result["lon"])
+
+            if not self._valid_coordinates(latitude, longitude):
+                raise GeocodingError(
+                    "Nominatim returned invalid coordinates."
+                )
+
             coords = Coordinates(
-                latitude=float(result["lat"]),
-                longitude=float(result["lon"]),
-                display_name=result.get("display_name", location_name),
+                latitude=latitude,
+                longitude=longitude,
+                display_name=result.get(
+                    "display_name",
+                    location_name,
+                ),
             )
 
-            # Cache the result
-            await redis.setex(
+            await self._set_cached(
                 cache_key,
-                GEOCODE_CACHE_TTL,
                 json.dumps(coords.to_dict()),
+                GEOCODE_CACHE_TTL,
             )
 
-            logger.info("geocode_success", query=location_name, coords=str(coords))
+            logger.info(
+                "geocode_success",
+                query=location_name,
+                coords=str(coords),
+            )
+
             return coords
 
-        except httpx.HTTPError as e:
-            logger.error("geocode_http_error", query=location_name, error=str(e))
-            raise GeocodingError(f"Geocoding service unavailable: {str(e)}")
+        except httpx.HTTPError as exc:
+            logger.error(
+                "geocode_http_error",
+                query=location_name,
+                error=str(exc),
+            )
 
-    async def reverse_geocode(self, latitude: float, longitude: float) -> Optional[str]:
-        """
-        Convert GPS coordinates to a human-readable location name.
-        Used for generating meaningful ride records from raw coordinates.
-        """
-        cache_key = f"reverse_geocode:{latitude:.5f}:{longitude:.5f}"
-        redis = await get_redis()
+            raise GeocodingError(
+                f"Geocoding service unavailable: {exc}"
+            ) from exc
 
-        cached = await redis.get(cache_key)
+        except (ValueError, TypeError, KeyError) as exc:
+            logger.error(
+                "geocode_invalid_response",
+                query=location_name,
+                error=str(exc),
+            )
+
+            raise GeocodingError(
+                "Geocoding service returned an invalid response."
+            ) from exc
+
+    async def reverse_geocode(
+        self,
+        latitude: float,
+        longitude: float,
+    ) -> Optional[str]:
+        """
+        Convert GPS coordinates into a human-readable location.
+        Returns formatted coordinates when reverse geocoding fails.
+        """
+
+        try:
+            latitude = float(latitude)
+            longitude = float(longitude)
+
+        except (ValueError, TypeError):
+            raise ValueError(
+                "Latitude and longitude must be numeric."
+            )
+
+        if not self._valid_coordinates(latitude, longitude):
+            raise ValueError("Invalid latitude or longitude.")
+
+        fallback = f"{latitude:.4f}, {longitude:.4f}"
+
+        cache_key = (
+            f"reverse_geocode:{latitude:.5f}:{longitude:.5f}"
+        )
+
+        cached = await self._get_cached(cache_key)
+
         if cached:
-            return cached.decode()
+            return cached
 
         params = {
             "lat": latitude,
             "lon": longitude,
             "format": "json",
-            "zoom": 17,    # street level
+            "zoom": 17,
             "addressdetails": 1,
         }
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.get(
-                    f"{self.base_url}/reverse",
-                    params=params,
-                    headers=self.headers,
+            result = await self._request_nominatim(
+                "reverse",
+                params,
+            )
+
+            if not isinstance(result, dict):
+                raise GeocodingError(
+                    "Nominatim returned an unexpected reverse response."
                 )
-                response.raise_for_status()
-                result = response.json()
 
-            display_name = result.get("display_name", f"{latitude}, {longitude}")
+            display_name = result.get("display_name") or fallback
 
-            await redis.setex(cache_key, GEOCODE_CACHE_TTL, display_name.encode())
+            await self._set_cached(
+                cache_key,
+                display_name,
+                REVERSE_GEOCODE_CACHE_TTL,
+            )
+
             return display_name
 
-        except httpx.HTTPError as e:
-            logger.error("reverse_geocode_error", lat=latitude, lon=longitude, error=str(e))
-            return f"{latitude:.4f}, {longitude:.4f}"
+        except httpx.HTTPError as exc:
+            logger.error(
+                "reverse_geocode_http_error",
+                lat=latitude,
+                lon=longitude,
+                error=str(exc),
+            )
+            return fallback
+
+        except (ValueError, TypeError, KeyError, GeocodingError) as exc:
+            logger.error(
+                "reverse_geocode_error",
+                lat=latitude,
+                lon=longitude,
+                error=str(exc),
+            )
+            return fallback
 
 
-# ── Singleton instance ─────────────────────────────────────────────────────────
+# Singleton instance imported by the Agent service.
 geocoding_service = GeocodingService()
