@@ -1,8 +1,11 @@
+
+
 """
 app/db/session.py
 -----------------
 Async SQLAlchemy engine and session factory.
-All database access in the app goes through get_db() dependency injection.
+
+All database access goes through get_db() or get_db_context().
 """
 
 from contextlib import asynccontextmanager
@@ -13,26 +16,32 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
 
-# ── Engine ─────────────────────────────────────────────────────────────────────
-# NullPool is used in testing to avoid connection pool issues.
-# In production, AsyncAdaptedQueuePool (the default) is used.
+
+# ── Database connection ───────────────────────────────────────────────────
+
+connect_args = {}
+
+if settings.DATABASE_SSL:
+    connect_args["ssl"] = "require"
 
 engine = create_async_engine(
     settings.DATABASE_URL,
-    connect_args={"ssl": "require"},
+    connect_args=connect_args,
     echo=settings.APP_DEBUG,
     pool_size=settings.DATABASE_POOL_SIZE,
     max_overflow=settings.DATABASE_MAX_OVERFLOW,
     pool_timeout=settings.DATABASE_POOL_TIMEOUT,
-    pool_pre_ping=True,   # verify connections are alive before use
+    pool_pre_ping=True,
 )
+
+
+# ── Session factory ────────────────────────────────────────────────────────
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,
@@ -43,38 +52,52 @@ AsyncSessionLocal = async_sessionmaker(
 )
 
 
-# ── Dependency ─────────────────────────────────────────────────────────────────
+# ── FastAPI database dependency ────────────────────────────────────────────
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """
-    FastAPI dependency that yields a database session per request.
-    Automatically commits on success and rolls back on any exception.
-    Usage: db: AsyncSession = Depends(get_db)
+    Provides one asynchronous database session per request.
+
+    Commits when the request completes successfully.
+    Rolls back if an exception occurs.
     """
+
     async with AsyncSessionLocal() as session:
         try:
             yield session
             await session.commit()
+
         except Exception:
             await session.rollback()
+            logger.exception("Database transaction failed.")
             raise
-        finally:
-            await session.close()
 
 
-# ── Context manager for background tasks (Celery) ─────────────────────────────
+# ── Background task database context ───────────────────────────────────────
 
 @asynccontextmanager
 async def get_db_context() -> AsyncGenerator[AsyncSession, None]:
     """
-    Use this in Celery tasks and scripts where FastAPI DI is not available.
+    Provides an asynchronous database session for Celery tasks
+    and standalone scripts.
     """
+
     async with AsyncSessionLocal() as session:
         try:
             yield session
             await session.commit()
+
         except Exception:
             await session.rollback()
+            logger.exception("Background database transaction failed.")
             raise
-        finally:
-            await session.close()
+
+
+# ── Shutdown ──────────────────────────────────────────────────────────────
+
+async def close_db() -> None:
+    """
+    Dispose of the database connection pool during application shutdown.
+    """
+    await engine.dispose()
+    logger.info("Database connection pool closed.")

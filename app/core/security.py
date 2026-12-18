@@ -126,16 +126,49 @@ def verify_otp(plain_otp: str, hashed_otp: str) -> bool:
     return hmac.compare_digest(expected, hashed_otp)
 
 
-# ── Webhook signature verification (PesaPal IPN) ──────────────────────────────
+# ── Webhook signature verification (Marz Pay & PesaPal IPN) ──────────────────────────────
 
-def verify_pesapal_signature(payload: str, signature: str, secret: str) -> bool:
+# def verify_pesapal_signature(payload: str, signature: str, secret: str) -> bool:
+#     """
+#     Verify that a PesaPal IPN callback is genuinely from PesaPal.
+#     Uses HMAC-SHA256 to compare the received signature against a recomputed one.
+#     """
+#     expected = hmac.new(
+#         secret.encode(),
+#         payload.encode(),
+#         hashlib.sha256,
+#     ).hexdigest()
+#     return hmac.compare_digest(expected, signature)
+
+
+def verify_marzpay_signature(
+    raw_body: bytes,
+    timestamp: str,
+    signature_header: str,
+    webhook_secret: str,
+) -> bool:
     """
-    Verify that a PesaPal IPN callback is genuinely from PesaPal.
-    Uses HMAC-SHA256 to compare the received signature against a recomputed one.
+    Verify a MarzPay webhook signature.
+
+    MarzPay signs: timestamp + "." + raw request body.
+    The signature header uses the v1= prefix.
     """
+    if not webhook_secret or not timestamp or not signature_header:
+        return False
+
+    signed_payload = timestamp.encode("utf-8") + b"." + raw_body
+
     expected = hmac.new(
-        secret.encode(),
-        payload.encode(),
+        webhook_secret.encode("utf-8"),
+        signed_payload,
         hashlib.sha256,
     ).hexdigest()
-    return hmac.compare_digest(expected, signature)
+
+    received = signature_header.strip()
+
+    if not received.startswith("v1="):
+        return False
+
+    received_digest = received[3:]
+
+    return hmac.compare_digest(expected, received_digest)

@@ -1,14 +1,19 @@
+
+
 """
 app/api/routes/admin.py
 ------------------------
 Admin-only endpoints for platform management.
-All routes require role=admin JWT token.
 
 Covers:
 - Driver onboarding and management
-- Delivery request handling and admin-to-passenger relay
+- Delivery request handling and admin-to-passenger messaging
 - Platform overview dashboard data
-- Driver strike management
+- Driver document verification
+- Ride oversight
+- Admin wallet and withdrawals
+- Audit logs
+- PIN management
 """
 
 import secrets
@@ -16,29 +21,49 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+)
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update, func, and_
+from sqlalchemy import select, update, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_admin
-from app.core.security import hash_pin
+from app.core.security import hash_pin, hash_password
+from app.core.logging import get_logger
 from app.db.session import get_db
 from app.models.models import (
-    User, DriverProfile, Ride, Delivery, Message, DriverStrike,
-    UserRole, DriverAvailability, DeliveryStatus, RideStatus,
-    MessageRole, MessageIntent, TransactionType, TransactionStatus
+    User,
+    DriverProfile,
+    Ride,
+    Delivery,
+    Message,
+    DriverStrike,
+    UserRole,
+    DriverAvailability,
+    DeliveryStatus,
+    RideStatus,
+    MessageRole,
+    MessageIntent,
+    TransactionType,
+    TransactionStatus,
 )
 from app.services.crud import issue_driver_strike
 from app.services.audit import log_admin_action
-from app.core.logging import get_logger
-from app.core.security import hash_pin, hash_password
+from app.services.notifications import notification_service
 
 logger = get_logger(__name__)
+
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
 
-# ── Driver Onboarding ──────────────────────────────────────────────────────────
+# ── Driver Onboarding ─────────────────────────────────────────────────────────
+
 
 class OnboardDriverBody(BaseModel):
     phone_number: str
@@ -57,23 +82,32 @@ async def onboard_driver(
     """
     Admin creates a new driver account.
     Generates an invite code and sets an initial PIN.
-    Driver logs in with their phone + OTP, then sets their own PIN.
     """
     import phonenumbers as pn
 
     try:
         parsed = pn.parse(body.phone_number, "UG")
-        normalized = pn.format_number(parsed, pn.PhoneNumberFormat.E164)
+        normalized = pn.format_number(
+            parsed,
+            pn.PhoneNumberFormat.E164,
+        )
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid phone number")
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid phone number",
+        )
 
-    # Check if user already exists
-    result = await db.execute(select(User).where(User.phone_number == normalized))
+    result = await db.execute(
+        select(User).where(User.phone_number == normalized)
+    )
     existing = result.scalar_one_or_none()
-    if existing:
-        raise HTTPException(status_code=409, detail="A user with this phone number already exists")
 
-    # Create user account
+    if existing:
+        raise HTTPException(
+            status_code=409,
+            detail="A user with this phone number already exists",
+        )
+
     user = User(
         id=uuid.uuid4(),
         phone_number=normalized,
@@ -81,20 +115,21 @@ async def onboard_driver(
         role=UserRole.DRIVER,
         is_active=True,
         password_hash=hash_password(body.initial_pin),
-        is_verified=True,   # admin-verified at onboarding
+        is_verified=True,
         must_change_password=True,
         wallet_balance_ugx=0,
     )
+
     db.add(user)
     await db.flush()
 
-    # Generate invite code
     invite_code = secrets.token_hex(4).upper()
 
-    # Calculate subscription expiry
-    subscription_expires = datetime.now(timezone.utc) + timedelta(days=30 * body.subscription_months)
+    subscription_expires = (
+        datetime.now(timezone.utc)
+        + timedelta(days=30 * body.subscription_months)
+    )
 
-    # Create driver profile
     driver_profile = DriverProfile(
         id=uuid.uuid4(),
         user_id=user.id,
@@ -111,22 +146,35 @@ async def onboard_driver(
         onboarded_by_admin_id=current_admin.id,
         is_documents_verified=False,
     )
+
     db.add(driver_profile)
+
     await log_admin_action(
-        db, admin_id=current_admin.id, action="onboard_driver",
-        target_type="user", target_id=str(user.id),
+        db,
+        admin_id=current_admin.id,
+        action="onboard_driver",
+        target_type="user",
+        target_id=str(user.id),
         details=f"name={body.name}, phone={normalized}",
     )
+
     await db.commit()
 
-    logger.info("driver_onboarded", driver_id=str(user.id), admin_id=str(current_admin.id))
+    logger.info(
+        "driver_onboarded",
+        driver_id=str(user.id),
+        admin_id=str(current_admin.id),
+    )
 
     return {
         "driver_id": str(user.id),
         "phone_number": normalized,
         "invite_code": invite_code,
         "subscription_expires_at": subscription_expires.isoformat(),
-        "message": f"Driver {body.name} onboarded successfully. Share the invite code with them.",
+        "message": (
+            f"Driver {body.name} onboarded successfully. "
+            "Share the invite code with them."
+        ),
     }
 
 
@@ -146,9 +194,12 @@ async def list_drivers(
     )
 
     if online_only:
-        query = query.where(DriverProfile.availability == DriverAvailability.ONLINE)
+        query = query.where(
+            DriverProfile.availability == DriverAvailability.ONLINE
+        )
 
     query = query.limit(limit).offset(offset)
+
     result = await db.execute(query)
     rows = result.fetchall()
 
@@ -162,7 +213,11 @@ async def list_drivers(
             "rating": profile.rating,
             "total_rides": profile.total_rides,
             "subscription_active": profile.subscription_active,
-            "subscription_expires_at": profile.subscription_expires_at.isoformat() if profile.subscription_expires_at else None,
+            "subscription_expires_at": (
+                profile.subscription_expires_at.isoformat()
+                if profile.subscription_expires_at
+                else None
+            ),
             "wallet_balance_ugx": user.wallet_balance_ugx,
             "documents_verified": profile.is_documents_verified,
             "plate_number": profile.plate_number,
@@ -177,27 +232,57 @@ async def suspend_driver(
     current_admin: Annotated[User, Depends(get_current_admin)],
     db: AsyncSession = Depends(get_db),
 ):
-    """Immediately suspend a driver. They go offline and cannot receive rides."""
-    driver_user = await db.get(User, uuid.UUID(driver_id))
+    """Immediately suspend a driver."""
+    try:
+        parsed_driver_id = uuid.UUID(driver_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid driver ID",
+        )
+
+    driver_user = await db.get(User, parsed_driver_id)
+
     if not driver_user or driver_user.role != UserRole.DRIVER:
-        raise HTTPException(status_code=404, detail="Driver not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Driver not found",
+        )
 
     await db.execute(
-        update(User).where(User.id == driver_user.id).values(is_active=False)
+        update(User)
+        .where(User.id == driver_user.id)
+        .values(is_active=False)
     )
+
     await db.execute(
         update(DriverProfile)
         .where(DriverProfile.user_id == driver_user.id)
-        .values(availability=DriverAvailability.OFFLINE, subscription_active=False)
+        .values(
+            availability=DriverAvailability.OFFLINE,
+            subscription_active=False,
+        )
     )
+
     await log_admin_action(
-        db, admin_id=current_admin.id, action="suspend_driver",
-        target_type="user", target_id=driver_id,
+        db,
+        admin_id=current_admin.id,
+        action="suspend_driver",
+        target_type="user",
+        target_id=driver_id,
     )
+
     await db.commit()
 
-    logger.info("driver_suspended", driver_id=driver_id, admin_id=str(current_admin.id))
-    return {"message": f"Driver {driver_user.name} has been suspended"}
+    logger.info(
+        "driver_suspended",
+        driver_id=driver_id,
+        admin_id=str(current_admin.id),
+    )
+
+    return {
+        "message": f"Driver {driver_user.name} has been suspended"
+    }
 
 
 @router.patch("/drivers/{driver_id}/reinstate")
@@ -207,35 +292,61 @@ async def reinstate_driver(
     db: AsyncSession = Depends(get_db),
 ):
     """Reinstate a suspended driver."""
-    driver_user = await db.get(User, uuid.UUID(driver_id))
+    try:
+        parsed_driver_id = uuid.UUID(driver_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid driver ID",
+        )
+
+    driver_user = await db.get(User, parsed_driver_id)
+
     if not driver_user or driver_user.role != UserRole.DRIVER:
-        raise HTTPException(status_code=404, detail="Driver not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Driver not found",
+        )
 
     profile_result = await db.execute(
-        select(DriverProfile).where(DriverProfile.user_id == driver_user.id)
+        select(DriverProfile).where(
+            DriverProfile.user_id == driver_user.id
+        )
     )
-    profile = profile_result.scalar_one_or_none()
-    if not profile:
-        raise HTTPException(status_code=404, detail="Driver profile not found")
 
-    # Only reinstate if subscription is still valid
+    profile = profile_result.scalar_one_or_none()
+
+    if not profile:
+        raise HTTPException(
+            status_code=404,
+            detail="Driver profile not found",
+        )
+
     is_subscription_valid = (
-        profile.subscription_expires_at
+        profile.subscription_expires_at is not None
         and profile.subscription_expires_at > datetime.now(timezone.utc)
     )
 
     await db.execute(
-        update(User).where(User.id == driver_user.id).values(is_active=True)
+        update(User)
+        .where(User.id == driver_user.id)
+        .values(is_active=True)
     )
+
     await db.execute(
         update(DriverProfile)
         .where(DriverProfile.user_id == driver_user.id)
         .values(subscription_active=is_subscription_valid)
     )
+
     await log_admin_action(
-        db, admin_id=current_admin.id, action="reinstate_driver",
-        target_type="user", target_id=driver_id,
+        db,
+        admin_id=current_admin.id,
+        action="reinstate_driver",
+        target_type="user",
+        target_id=driver_id,
     )
+
     await db.commit()
 
     return {
@@ -252,16 +363,41 @@ async def renew_subscription(
     db: AsyncSession = Depends(get_db),
 ):
     """Manually renew a driver's subscription after they pay."""
+    try:
+        parsed_driver_id = uuid.UUID(driver_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid driver ID",
+        )
+
+    if months < 1 or months > 12:
+        raise HTTPException(
+            status_code=400,
+            detail="Months must be between 1 and 12",
+        )
+
     profile_result = await db.execute(
-        select(DriverProfile).where(DriverProfile.user_id == uuid.UUID(driver_id))
+        select(DriverProfile).where(
+            DriverProfile.user_id == parsed_driver_id
+        )
     )
+
     profile = profile_result.scalar_one_or_none()
+
     if not profile:
-        raise HTTPException(status_code=404, detail="Driver profile not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Driver profile not found",
+        )
 
     now = datetime.now(timezone.utc)
-    # Extend from current expiry or from now, whichever is later
-    base = max(profile.subscription_expires_at or now, now)
+
+    base = max(
+        profile.subscription_expires_at or now,
+        now,
+    )
+
     new_expiry = base + timedelta(days=30 * months)
 
     await db.execute(
@@ -272,10 +408,16 @@ async def renew_subscription(
             subscription_expires_at=new_expiry,
         )
     )
+
     await log_admin_action(
-        db, admin_id=current_admin.id, action="renew_subscription",
-        target_type="user", target_id=driver_id, details=f"months={months}",
+        db,
+        admin_id=current_admin.id,
+        action="renew_subscription",
+        target_type="user",
+        target_id=driver_id,
+        details=f"months={months}",
     )
+
     await db.commit()
 
     return {
@@ -293,22 +435,38 @@ async def add_strike(
     notes: str = "",
 ):
     """Manually issue a strike to a driver."""
+    try:
+        parsed_driver_id = uuid.UUID(driver_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid driver ID",
+        )
+
     await issue_driver_strike(
         db=db,
-        driver_user_id=uuid.UUID(driver_id),
+        driver_user_id=parsed_driver_id,
         reason=reason,
         notes=notes,
         admin_id=current_admin.id,
     )
+
     await log_admin_action(
-        db, admin_id=current_admin.id, action="issue_strike",
-        target_type="user", target_id=driver_id, details=f"reason={reason}",
+        db,
+        admin_id=current_admin.id,
+        action="issue_strike",
+        target_type="user",
+        target_id=driver_id,
+        details=f"reason={reason}",
     )
+
     await db.commit()
+
     return {"message": "Strike issued"}
 
 
 # ── Driver Document Verification ──────────────────────────────────────────────
+
 
 @router.get("/drivers/{driver_id}/documents")
 async def get_driver_documents(
@@ -317,12 +475,27 @@ async def get_driver_documents(
     db: AsyncSession = Depends(get_db),
 ):
     """Admin views a driver's uploaded verification documents."""
+    try:
+        parsed_driver_id = uuid.UUID(driver_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid driver ID",
+        )
+
     profile_result = await db.execute(
-        select(DriverProfile).where(DriverProfile.user_id == uuid.UUID(driver_id))
+        select(DriverProfile).where(
+            DriverProfile.user_id == parsed_driver_id
+        )
     )
+
     profile = profile_result.scalar_one_or_none()
+
     if not profile:
-        raise HTTPException(status_code=404, detail="Driver profile not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Driver profile not found",
+        )
 
     from app.services.storage import storage_service
 
@@ -344,36 +517,71 @@ async def verify_driver_documents(
     db: AsyncSession = Depends(get_db),
 ):
     """Admin approves a driver's documents after manual review."""
-    profile_result = await db.execute(
-        select(DriverProfile).where(DriverProfile.user_id == uuid.UUID(driver_id))
-    )
-    profile = profile_result.scalar_one_or_none()
-    if not profile:
-        raise HTTPException(status_code=404, detail="Driver profile not found")
+    try:
+        parsed_driver_id = uuid.UUID(driver_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid driver ID",
+        )
 
-    if not all([profile.national_id_doc, profile.license_doc, profile.registration_doc]):
-        raise HTTPException(status_code=400, detail="All three documents must be uploaded before verification")
+    profile_result = await db.execute(
+        select(DriverProfile).where(
+            DriverProfile.user_id == parsed_driver_id
+        )
+    )
+
+    profile = profile_result.scalar_one_or_none()
+
+    if not profile:
+        raise HTTPException(
+            status_code=404,
+            detail="Driver profile not found",
+        )
+
+    if not all(
+        [
+            profile.national_id_doc,
+            profile.license_doc,
+            profile.registration_doc,
+        ]
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="All three documents must be uploaded before verification",
+        )
 
     await db.execute(
         update(DriverProfile)
         .where(DriverProfile.id == profile.id)
         .values(is_documents_verified=True)
     )
+
     await log_admin_action(
-        db, admin_id=current_admin.id, action="verify_documents",
-        target_type="user", target_id=driver_id,
+        db,
+        admin_id=current_admin.id,
+        action="verify_documents",
+        target_type="user",
+        target_id=driver_id,
     )
+
     await db.commit()
 
-    logger.info("driver_documents_verified", driver_id=driver_id, admin_id=str(current_admin.id))
+    logger.info(
+        "driver_documents_verified",
+        driver_id=driver_id,
+        admin_id=str(current_admin.id),
+    )
+
     return {"message": "Documents verified"}
 
 
 # ── Delivery Management ────────────────────────────────────────────────────────
 
+
 class AdminDeliveryReplyBody(BaseModel):
     message: str = Field(..., min_length=1, max_length=1000)
-    new_status: Optional[str] = None   # negotiating | confirmed | cancelled
+    new_status: Optional[str] = None
 
 
 @router.get("/deliveries")
@@ -389,37 +597,57 @@ async def list_deliveries(
 
     if status_filter:
         try:
-            query = query.where(Delivery.status == DeliveryStatus(status_filter))
+            delivery_status = DeliveryStatus(status_filter)
         except ValueError:
-            raise HTTPException(status_code=400, detail=f"Invalid status: {status_filter}")
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid status: {status_filter}",
+            )
+
+        query = query.where(Delivery.status == delivery_status)
 
     query = query.limit(limit).offset(offset)
+
     result = await db.execute(query)
     deliveries = result.scalars().all()
 
-    # Load passenger details for each delivery
     passenger_ids = list({d.passenger_id for d in deliveries})
-    passengers_result = await db.execute(
-        select(User).where(User.id.in_(passenger_ids))
-    )
-    passengers = {u.id: u for u in passengers_result.scalars().all()}
+
+    passengers = {}
+
+    if passenger_ids:
+        passengers_result = await db.execute(
+            select(User).where(User.id.in_(passenger_ids))
+        )
+        passengers = {
+            user.id: user
+            for user in passengers_result.scalars().all()
+        }
 
     return [
         {
-            "id": str(d.id),
-            "passenger_id": str(d.passenger_id),
-            "passenger_name": passengers.get(d.passenger_id, User()).name or "Unknown",
-            "passenger_phone": passengers.get(d.passenger_id, User()).phone_number or "",
-            "pickup_name": d.pickup_name,
-            "dropoff_name": d.dropoff_name,
-            "item_description": d.item_description,
-            "is_urgent": d.is_urgent,
-            "agreed_fare_ugx": d.agreed_fare_ugx,
-            "status": d.status.value,
-            "admin_notes": d.admin_notes,
-            "created_at": d.created_at.isoformat(),
+            "id": str(delivery.id),
+            "passenger_id": str(delivery.passenger_id),
+            "passenger_name": (
+                passengers[delivery.passenger_id].name
+                if delivery.passenger_id in passengers
+                else "Unknown"
+            ),
+            "passenger_phone": (
+                passengers[delivery.passenger_id].phone_number
+                if delivery.passenger_id in passengers
+                else ""
+            ),
+            "pickup_name": delivery.pickup_name,
+            "dropoff_name": delivery.dropoff_name,
+            "item_description": delivery.item_description,
+            "is_urgent": delivery.is_urgent,
+            "agreed_fare_ugx": delivery.agreed_fare_ugx,
+            "status": delivery.status.value,
+            "admin_notes": delivery.admin_notes,
+            "created_at": delivery.created_at.isoformat(),
         }
-        for d in deliveries
+        for delivery in deliveries
     ]
 
 
@@ -430,18 +658,35 @@ async def get_delivery_conversation(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Get the full conversation thread for a delivery request.
-    Admin reads this to understand what the passenger needs.
+    Get the complete conversation for a delivery.
+
+    Includes passenger messages, Agent messages, and admin messages.
     """
-    delivery = await db.get(Delivery, uuid.UUID(delivery_id))
+    try:
+        parsed_delivery_id = uuid.UUID(delivery_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid delivery ID",
+        )
+
+    delivery = await db.get(Delivery, parsed_delivery_id)
+
     if not delivery:
-        raise HTTPException(status_code=404, detail="Delivery not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Delivery not found",
+        )
 
     result = await db.execute(
         select(Message)
         .where(Message.delivery_id == delivery.id)
-        .order_by(Message.created_at.asc())
+        .order_by(
+            Message.created_at.asc(),
+            Message.id.asc(),
+        )
     )
+
     messages = result.scalars().all()
 
     return {
@@ -455,11 +700,11 @@ async def get_delivery_conversation(
         },
         "messages": [
             {
-                "role": m.role.value,
-                "content": m.content,
-                "created_at": m.created_at.isoformat(),
+                "role": message.role.value,
+                "content": message.content,
+                "created_at": message.created_at.isoformat(),
             }
-            for m in messages
+            for message in messages
         ],
     }
 
@@ -472,113 +717,218 @@ async def reply_to_delivery(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Admin sends a message to the passenger via the delivery thread.
-    The agent relays this as if it came from the platform.
+    Send an admin reply to a passenger's delivery conversation.
 
-    This is the core of the admin-supervised delivery flow:
-    admin types here -> agent voices it to the passenger.
+    The original admin message and its exact Agent copy are saved
+    together against the same delivery.
+
+    The passenger is notified after the database commit succeeds.
     """
-    delivery = await db.get(Delivery, uuid.UUID(delivery_id))
+    try:
+        parsed_delivery_id = uuid.UUID(delivery_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid delivery ID",
+        )
+
+    delivery = await db.get(Delivery, parsed_delivery_id)
+
     if not delivery:
-        raise HTTPException(status_code=404, detail="Delivery not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Delivery not found",
+        )
 
-    # Save admin message to the conversation
-    admin_message = Message(
-        id=uuid.uuid4(),
-        user_id=current_admin.id,
-        role=MessageRole.ADMIN,
-        content=body.message,
-        intent=MessageIntent.NONE,
-        delivery_id=delivery.id,
-    )
-    db.add(admin_message)
+    message_text = body.message.strip()
 
-    # Update delivery status if provided
+    if not message_text:
+        raise HTTPException(
+            status_code=400,
+            detail="Message cannot be empty",
+        )
+
+    new_status = None
+
     if body.new_status:
         try:
             new_status = DeliveryStatus(body.new_status)
-            updates = {"status": new_status, "admin_id": current_admin.id}
-            if new_status in [DeliveryStatus.COMPLETED, DeliveryStatus.CANCELLED]:
-                updates["resolved_at"] = datetime.now(timezone.utc)
-            await db.execute(
-                update(Delivery).where(Delivery.id == delivery.id).values(**updates)
-            )
         except ValueError:
-            raise HTTPException(status_code=400, detail=f"Invalid status: {body.new_status}")
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid status: {body.new_status}",
+            )
 
-    await log_admin_action(
-        db, admin_id=current_admin.id, action="delivery_reply",
-        target_type="delivery", target_id=delivery_id, details=body.message[:200],
-    )
-    await db.commit()
+    # Capture identifiers before committing.
+    delivery_uuid = delivery.id
+    passenger_id = delivery.passenger_id
 
-    # Relay admin message to passenger in background (non-blocking)
-    import asyncio as _asyncio
-    _asyncio.create_task(_relay_admin_message(
-        admin_message=body.message,
-        passenger_id=delivery.passenger_id,
-        delivery_id=delivery.id,
-    ))
+    try:
+        # Save the admin's original message.
+        admin_message = Message(
+            id=uuid.uuid4(),
+            user_id=current_admin.id,
+            role=MessageRole.ADMIN,
+            content=message_text,
+            intent=MessageIntent.NONE,
+            delivery_id=delivery_uuid,
+        )
+
+        # Save an exact passenger-facing copy.
+        passenger_message = Message(
+            id=uuid.uuid4(),
+            user_id=passenger_id,
+            role=MessageRole.AGENT,
+            content=message_text,
+            intent=MessageIntent.DELIVERY_REQUEST,
+            delivery_id=delivery_uuid,
+        )
+
+        db.add_all(
+            [
+                admin_message,
+                passenger_message,
+            ]
+        )
+
+        updates = {
+            "admin_id": current_admin.id,
+        }
+
+        if new_status is not None:
+            updates["status"] = new_status
+
+            if new_status in (
+                DeliveryStatus.COMPLETED,
+                DeliveryStatus.CANCELLED,
+            ):
+                updates["resolved_at"] = datetime.now(timezone.utc)
+
+        await db.execute(
+            update(Delivery)
+            .where(Delivery.id == delivery_uuid)
+            .values(**updates)
+        )
+
+        await log_admin_action(
+            db,
+            admin_id=current_admin.id,
+            action="delivery_reply",
+            target_type="delivery",
+            target_id=str(delivery_uuid),
+            details=message_text[:200],
+        )
+
+        # Persist both conversation messages before notification.
+        await db.commit()
+
+    except Exception:
+        await db.rollback()
+        raise
+
+    # Notification failure must never undo a saved conversation.
+    try:
+        await notification_service.notify_passenger_delivery_message(
+            passenger_id=passenger_id,
+            delivery_id=delivery_uuid,
+            db=db,
+        )
+    except Exception as notification_error:
+        logger.error(
+            "passenger_delivery_notification_failed",
+            delivery_id=str(delivery_uuid),
+            error=str(notification_error),
+        )
+
     return {
         "message": "Reply sent",
-        "delivery_id": delivery_id,
+        "delivery_id": str(delivery_uuid),
     }
 
 
+# ── Admin Document Upload ──────────────────────────────────────────────────────
 
-# ── Admin Document Upload ─────────────────────────────────────────────────────
 
 @router.post("/drivers/{driver_id}/upload-document")
 async def admin_upload_driver_document(
     driver_id: str,
     current_admin: Annotated[User, Depends(get_current_admin)],
     db: AsyncSession = Depends(get_db),
-    doc_type: str = Form(...),   # national_id | license | registration
+    doc_type: str = Form(...),
     file: UploadFile = File(...),
 ):
     """
     Admin uploads a verification document on behalf of a driver.
-    Useful during in-person onboarding where admin collects documents directly.
-    Re-uploading resets is_documents_verified - admin must re-verify.
-    """
-    from fastapi import File, Form, UploadFile
 
-    valid_types = {"national_id", "license", "registration"}
+    Re-uploading resets document verification.
+    """
+    valid_types = {
+        "national_id",
+        "license",
+        "registration",
+    }
+
     if doc_type not in valid_types:
         raise HTTPException(
             status_code=400,
-            detail=f"doc_type must be one of {sorted(valid_types)}"
+            detail=f"doc_type must be one of {sorted(valid_types)}",
         )
 
-    allowed_extensions = {".jpg", ".jpeg", ".png", ".pdf"}
+    allowed_extensions = {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".pdf",
+    }
+
     ext = (
         "." + file.filename.rsplit(".", 1)[-1].lower()
         if file.filename and "." in file.filename
         else ""
     )
+
     if ext not in allowed_extensions:
         raise HTTPException(
             status_code=400,
-            detail="Only JPG, PNG, or PDF files are accepted"
+            detail="Only JPG, PNG, or PDF files are accepted",
+        )
+
+    try:
+        parsed_driver_id = uuid.UUID(driver_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid driver ID",
         )
 
     profile_result = await db.execute(
-        select(DriverProfile).where(DriverProfile.user_id == uuid.UUID(driver_id))
+        select(DriverProfile).where(
+            DriverProfile.user_id == parsed_driver_id
+        )
     )
+
     profile = profile_result.scalar_one_or_none()
+
     if not profile:
-        raise HTTPException(status_code=404, detail="Driver profile not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Driver profile not found",
+        )
 
     content_bytes = await file.read()
+
     from app.core.config import settings as _settings
+
     max_bytes = _settings.STORAGE_MAX_UPLOAD_MB * 1024 * 1024
+
     if len(content_bytes) > max_bytes:
         raise HTTPException(
             status_code=400,
-            detail=f"File exceeds {_settings.STORAGE_MAX_UPLOAD_MB}MB limit"
+            detail=f"File exceeds {_settings.STORAGE_MAX_UPLOAD_MB}MB limit",
         )
 
     from app.services.storage import storage_service
+
     key = await storage_service.upload(
         driver_user_id=driver_id,
         doc_type=doc_type,
@@ -591,11 +941,18 @@ async def admin_upload_driver_document(
         "license": "license_doc",
         "registration": "registration_doc",
     }
+
     await db.execute(
         update(DriverProfile)
         .where(DriverProfile.id == profile.id)
-        .values(**{column_map[doc_type]: key, "is_documents_verified": False})
+        .values(
+            **{
+                column_map[doc_type]: key,
+                "is_documents_verified": False,
+            }
+        )
     )
+
     await log_admin_action(
         db,
         admin_id=current_admin.id,
@@ -604,51 +961,19 @@ async def admin_upload_driver_document(
         target_id=driver_id,
         details=f"doc_type={doc_type}",
     )
+
     await db.commit()
 
     return {
-        "message": f"{doc_type.replace('_', ' ')} uploaded by admin. Pending verification.",
+        "message": (
+            f"{doc_type.replace('_', ' ')} uploaded by admin. "
+            "Pending verification."
+        ),
         "storage_key": key,
     }
 
-# ── Dashboard ──────────────────────────────────────────────────────────────────
 
-
-async def _relay_admin_message(admin_message: str, passenger_id, delivery_id):
-    """
-    Relay admin delivery reply to passenger as an agent message.
-    Runs in background so admin gets immediate HTTP response.
-    """
-    try:
-        from app.services.agent.llm_client import llm_client
-        from app.services.agent.system_prompt import build_system_prompt
-        from app.db.session import AsyncSessionLocal
-
-        relay_prompt = (
-            f"The admin has provided this response to the passenger's delivery request: "
-            f'"{admin_message}". '
-            "Relay it warmly as the platform's voice. "
-            "Do not add information that wasn't in the admin's message. Keep it brief."
-        )
-        agent_reply = await llm_client.complete(
-            system_prompt=build_system_prompt(context_note=relay_prompt),
-            messages=[{"role": "user", "content": "What's the update on my delivery?"}],
-            max_tokens=200,
-        )
-        async with AsyncSessionLocal() as db:
-            msg = Message(
-                id=uuid.uuid4(),
-                user_id=passenger_id,
-                role=MessageRole.AGENT,
-                content=agent_reply,
-                intent=MessageIntent.DELIVERY_REQUEST,
-                delivery_id=delivery_id,
-            )
-            db.add(msg)
-            await db.commit()
-    except Exception as _e:
-        import logging
-        logging.getLogger(__name__).error(f"relay_admin_message_failed: {_e}")
+# ── Dashboard ─────────────────────────────────────────────────────────────────
 
 
 @router.get("/dashboard")
@@ -656,42 +981,50 @@ async def get_dashboard(
     current_admin: Annotated[User, Depends(get_current_admin)],
     db: AsyncSession = Depends(get_db),
 ):
-    """
-    Platform overview stats for the admin dashboard.
-    """
+    """Platform overview statistics."""
     now = datetime.now(timezone.utc)
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    # Drivers online right now
+    today_start = now.replace(
+        hour=0,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+
     online_result = await db.execute(
         select(func.count(DriverProfile.id)).where(
             DriverProfile.availability == DriverAvailability.ONLINE
         )
     )
+
     drivers_online = online_result.scalar() or 0
 
-    # Active rides right now
     active_rides_result = await db.execute(
         select(func.count(Ride.id)).where(
-            Ride.status.in_([
-                RideStatus.MATCHED, RideStatus.ACCEPTED,
-                RideStatus.DRIVER_ARRIVING, RideStatus.IN_PROGRESS
-            ])
+            Ride.status.in_(
+                [
+                    RideStatus.MATCHED,
+                    RideStatus.ACCEPTED,
+                    RideStatus.DRIVER_ARRIVING,
+                    RideStatus.IN_PROGRESS,
+                ]
+            )
         )
     )
+
     active_rides = active_rides_result.scalar() or 0
 
-    # Rides completed today
     today_rides_result = await db.execute(
         select(func.count(Ride.id)).where(
             Ride.status == RideStatus.PAID,
             Ride.completed_at >= today_start,
         )
     )
+
     rides_today = today_rides_result.scalar() or 0
 
-    # Revenue today (commission collected)
     from app.models.models import Transaction
+
     revenue_result = await db.execute(
         select(func.sum(Transaction.amount_ugx)).where(
             Transaction.type == TransactionType.COMMISSION,
@@ -699,22 +1032,28 @@ async def get_dashboard(
             Transaction.created_at >= today_start,
         )
     )
+
     revenue_today = revenue_result.scalar() or 0
 
-    # Pending deliveries
     pending_deliveries_result = await db.execute(
         select(func.count(Delivery.id)).where(
-            Delivery.status.in_([DeliveryStatus.PENDING, DeliveryStatus.UNDER_REVIEW])
+            Delivery.status.in_(
+                [
+                    DeliveryStatus.PENDING,
+                    DeliveryStatus.UNDER_REVIEW,
+                ]
+            )
         )
     )
+
     pending_deliveries = pending_deliveries_result.scalar() or 0
 
-    # Total active drivers (subscription active)
     total_active_result = await db.execute(
         select(func.count(DriverProfile.id)).where(
-            DriverProfile.subscription_active == True
+            DriverProfile.subscription_active.is_(True)
         )
     )
+
     total_active_drivers = total_active_result.scalar() or 0
 
     return {
@@ -728,7 +1067,8 @@ async def get_dashboard(
     }
 
 
-# ── Ride Oversight ─────────────────────────────────────────────────────────────
+# ── Ride Oversight ────────────────────────────────────────────────────────────
+
 
 @router.get("/rides")
 async def list_rides(
@@ -743,28 +1083,44 @@ async def list_rides(
 
     if status_filter:
         try:
-            query = query.where(Ride.status == RideStatus(status_filter))
+            ride_status = RideStatus(status_filter)
         except ValueError:
-            raise HTTPException(status_code=400, detail=f"Invalid status: {status_filter}")
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid status: {status_filter}",
+            )
 
-    result = await db.execute(query.limit(limit).offset(offset))
+        query = query.where(Ride.status == ride_status)
+
+    result = await db.execute(
+        query.limit(limit).offset(offset)
+    )
+
     rides = result.scalars().all()
 
     return [
         {
-            "id": str(r.id),
-            "passenger_id": str(r.passenger_id),
-            "driver_id": str(r.driver_id) if r.driver_id else None,
-            "pickup_name": r.pickup_name,
-            "dropoff_name": r.dropoff_name,
-            "status": r.status.value,
-            "estimated_fare_ugx": r.estimated_fare_ugx,
-            "final_fare_ugx": r.final_fare_ugx,
-            "commission_ugx": r.commission_ugx,
-            "requested_at": r.requested_at.isoformat(),
-            "completed_at": r.completed_at.isoformat() if r.completed_at else None,
+            "id": str(ride.id),
+            "passenger_id": str(ride.passenger_id),
+            "driver_id": (
+                str(ride.driver_id)
+                if ride.driver_id
+                else None
+            ),
+            "pickup_name": ride.pickup_name,
+            "dropoff_name": ride.dropoff_name,
+            "status": ride.status.value,
+            "estimated_fare_ugx": ride.estimated_fare_ugx,
+            "final_fare_ugx": ride.final_fare_ugx,
+            "commission_ugx": ride.commission_ugx,
+            "requested_at": ride.requested_at.isoformat(),
+            "completed_at": (
+                ride.completed_at.isoformat()
+                if ride.completed_at
+                else None
+            ),
         }
-        for r in rides
+        for ride in rides
     ]
 
 
@@ -774,18 +1130,24 @@ async def get_ride_gps_trail(
     current_admin: Annotated[User, Depends(get_current_admin)],
     db: AsyncSession = Depends(get_db),
 ):
-    """
-    Get the full GPS trail for a ride.
-    Used for dispute resolution - admin can see exactly where the driver went.
-    """
+    """Get the full GPS trail for a ride."""
     from app.models.models import GPSTrailPoint
     from geoalchemy2.shape import to_shape
 
+    try:
+        parsed_ride_id = uuid.UUID(ride_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid ride ID",
+        )
+
     result = await db.execute(
         select(GPSTrailPoint)
-        .where(GPSTrailPoint.ride_id == uuid.UUID(ride_id))
+        .where(GPSTrailPoint.ride_id == parsed_ride_id)
         .order_by(GPSTrailPoint.recorded_at.asc())
     )
+
     points = result.scalars().all()
 
     return {
@@ -793,16 +1155,18 @@ async def get_ride_gps_trail(
         "point_count": len(points),
         "trail": [
             {
-                "latitude": to_shape(p.location).y,
-                "longitude": to_shape(p.location).x,
-                "speed_kmh": p.speed_kmh,
-                "accuracy_meters": p.accuracy_meters,
-                "recorded_at": p.recorded_at.isoformat(),
+                "latitude": to_shape(point.location).y,
+                "longitude": to_shape(point.location).x,
+                "speed_kmh": point.speed_kmh,
+                "accuracy_meters": point.accuracy_meters,
+                "recorded_at": point.recorded_at.isoformat(),
             }
-            for p in points
+            for point in points
         ],
     }
 
+
+# ── Delivery Photo Upload ──────────────────────────────────────────────────────
 
 
 @router.post("/deliveries/{delivery_id}/photo")
@@ -813,26 +1177,57 @@ async def admin_upload_delivery_photo(
     file: UploadFile = File(...),
 ):
     """
-    Admin uploads a photo related to the delivery
-    (e.g. photo of item before pickup, or proof of delivery).
-    URL is stored on the delivery and returned to the passenger via polling.
+    Admin uploads a photo related to a delivery.
+
+    The URL is stored on the delivery and can be retrieved by the passenger.
     """
     from app.services.storage import storage_service, StorageError
-    from sqlalchemy import update as _update
+    from app.core.config import settings as _settings
 
-    delivery = await db.get(Delivery, uuid.UUID(delivery_id))
+    try:
+        parsed_delivery_id = uuid.UUID(delivery_id)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid delivery ID",
+        )
+
+    delivery = await db.get(Delivery, parsed_delivery_id)
+
     if not delivery:
-        raise HTTPException(status_code=404, detail="Delivery not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Delivery not found",
+        )
 
-    allowed = {".jpg", ".jpeg", ".png", ".webp"}
-    ext = ("." + file.filename.rsplit(".", 1)[-1].lower()) if file.filename and "." in file.filename else ""
-    if ext not in allowed:
-        raise HTTPException(status_code=400, detail="Only JPG, PNG, or WebP images are accepted")
+    allowed_extensions = {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+    }
 
-    from app.core.config import settings as _s
+    ext = (
+        "." + file.filename.rsplit(".", 1)[-1].lower()
+        if file.filename and "." in file.filename
+        else ""
+    )
+
+    if ext not in allowed_extensions:
+        raise HTTPException(
+            status_code=400,
+            detail="Only JPG, PNG, or WebP images are accepted",
+        )
+
     content_bytes = await file.read()
-    if len(content_bytes) > _s.STORAGE_MAX_UPLOAD_MB * 1024 * 1024:
-        raise HTTPException(status_code=400, detail=f"File exceeds {_s.STORAGE_MAX_UPLOAD_MB}MB limit")
+
+    max_bytes = _settings.STORAGE_MAX_UPLOAD_MB * 1024 * 1024
+
+    if len(content_bytes) > max_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"File exceeds {_settings.STORAGE_MAX_UPLOAD_MB}MB limit",
+        )
 
     try:
         url = await storage_service.upload_photo(
@@ -840,12 +1235,18 @@ async def admin_upload_delivery_photo(
             filename=file.filename or f"photo{ext}",
             folder="delivery-admin-photos",
         )
-    except StorageError as e:
-        raise HTTPException(status_code=500, detail=f"Upload failed: {e}")
+    except StorageError as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Upload failed: {error}",
+        )
 
     await db.execute(
-        _update(Delivery).where(Delivery.id == delivery.id).values(admin_photo_url=url)
+        update(Delivery)
+        .where(Delivery.id == delivery.id)
+        .values(admin_photo_url=url)
     )
+
     await log_admin_action(
         db,
         admin_id=current_admin.id,
@@ -853,16 +1254,22 @@ async def admin_upload_delivery_photo(
         target_type="delivery",
         target_id=delivery_id,
     )
+
     await db.commit()
 
-    return {"url": url, "message": "Photo uploaded"}
+    return {
+        "url": url,
+        "message": "Photo uploaded",
+    }
 
+
+# ── Admin Account Management ───────────────────────────────────────────────────
 
 
 class CreateAdminBody(BaseModel):
     phone_number: str
     name: str
-    initial_password: str = "Admin@2026"   # admin must change on first login
+    initial_password: str = "Admin@2026"
 
 
 @router.post("/create-admin")
@@ -873,33 +1280,41 @@ async def create_admin(
 ):
     """
     Super admin creates a new admin account.
-    Only the phone number set in SUPER_ADMIN_PHONE can call this.
-    New admin is forced to change password on first login.
     """
-    from app.core.config import settings as _s
+    from app.core.config import settings as _settings
     from app.services.crud import get_user_by_phone, create_user
-    from app.core.security import hash_password as _hp
-    import phonenumbers as _ph
+    import phonenumbers as _phonenumbers
 
-    # Only super admin can create admins
-    if not _s.SUPER_ADMIN_PHONE or current_admin.phone_number != _s.SUPER_ADMIN_PHONE:
+    if (
+        not _settings.SUPER_ADMIN_PHONE
+        or current_admin.phone_number != _settings.SUPER_ADMIN_PHONE
+    ):
         raise HTTPException(
             status_code=403,
-            detail="Only the platform super admin can create admin accounts"
+            detail="Only the platform super admin can create admin accounts",
         )
 
-    # Normalize phone
     try:
-        parsed = _ph.parse(body.phone_number, "UG")
-        normalized = _ph.format_number(parsed, _ph.PhoneNumberFormat.E164)
+        parsed = _phonenumbers.parse(body.phone_number, "UG")
+        normalized = _phonenumbers.format_number(
+            parsed,
+            _phonenumbers.PhoneNumberFormat.E164,
+        )
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid phone number")
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid phone number",
+        )
 
-    existing = await get_user_by_phone(phone_number=normalized, db=db)
+    existing = await get_user_by_phone(
+        phone_number=normalized,
+        db=db,
+    )
+
     if existing:
         raise HTTPException(
             status_code=409,
-            detail="An account with this phone number already exists"
+            detail="An account with this phone number already exists",
         )
 
     user = await create_user(
@@ -907,10 +1322,11 @@ async def create_admin(
         name=body.name.strip(),
         role="admin",
         db=db,
-        password_hash=_hp(body.initial_password),
+        password_hash=hash_password(body.initial_password),
         must_change_password=True,
     )
-    await db.commit()
+
+    await db.flush()
 
     await log_admin_action(
         db,
@@ -920,17 +1336,22 @@ async def create_admin(
         target_id=str(user.id),
         details=f"Created admin: {body.name} ({normalized})",
     )
+
     await db.commit()
 
     return {
         "message": f"Admin account created for {body.name}",
         "phone_number": normalized,
         "must_change_password": True,
-        "note": "Share the initial password with them. They will be forced to change it on first login.",
+        "note": (
+            "Share the initial password with them. "
+            "They will be forced to change it on first login."
+        ),
     }
 
 
 # ── Admin Wallet ──────────────────────────────────────────────────────────────
+
 
 @router.get("/wallet/balance")
 async def get_admin_wallet_balance(
@@ -938,29 +1359,28 @@ async def get_admin_wallet_balance(
     db: AsyncSession = Depends(get_db),
 ):
     """Admin views accumulated commission balance."""
-    from sqlalchemy import func as _func
-    from app.models.models import Transaction, TransactionType, TransactionStatus
+    from app.models.models import Transaction
 
-    # Total commissions received
     result = await db.execute(
-        select(_func.coalesce(_func.sum(Transaction.amount_ugx), 0))
+        select(func.coalesce(func.sum(Transaction.amount_ugx), 0))
         .where(
             Transaction.user_id == current_admin.id,
             Transaction.type == TransactionType.COMMISSION,
             Transaction.status == TransactionStatus.COMPLETED,
         )
     )
+
     total_commissions = result.scalar()
 
-    # Total withdrawn
     result2 = await db.execute(
-        select(_func.coalesce(_func.sum(Transaction.amount_ugx), 0))
+        select(func.coalesce(func.sum(Transaction.amount_ugx), 0))
         .where(
             Transaction.user_id == current_admin.id,
             Transaction.type == TransactionType.WITHDRAWAL,
             Transaction.status == TransactionStatus.COMPLETED,
         )
     )
+
     total_withdrawn = result2.scalar()
 
     return {
@@ -972,7 +1392,7 @@ async def get_admin_wallet_balance(
 
 class AdminWithdrawBody(BaseModel):
     amount_ugx: int
-    phone_number: Optional[str] = None   # defaults to admin's registered phone
+    phone_number: Optional[str] = None
 
 
 @router.post("/wallet/withdraw")
@@ -983,13 +1403,16 @@ async def admin_withdraw_commissions(
 ):
     """Admin withdraws accumulated commissions to mobile money."""
     from app.services.payment import payment_service
+
     phone = body.phone_number or current_admin.phone_number
+
     result = await payment_service.initiate_admin_withdrawal(
         admin=current_admin,
         amount_ugx=body.amount_ugx,
         phone_number=phone,
         db=db,
     )
+
     await log_admin_action(
         db,
         admin_id=current_admin.id,
@@ -998,11 +1421,14 @@ async def admin_withdraw_commissions(
         target_id=str(current_admin.id),
         details=f"Withdrew {body.amount_ugx:,} UGX to {phone}",
     )
+
     await db.commit()
+
     return result
 
 
-# ── Audit Log ───────────────────────────────────────────────────────────────
+# ── Audit Log ─────────────────────────────────────────────────────────────────
+
 
 @router.get("/audit-log")
 async def get_audit_log(
@@ -1011,7 +1437,7 @@ async def get_audit_log(
     limit: int = 50,
     offset: int = 0,
 ):
-    """Chronological log of every admin action - who did what, when."""
+    """Chronological log of every admin action."""
     from app.models.models import AdminAuditLog
 
     result = await db.execute(
@@ -1021,6 +1447,7 @@ async def get_audit_log(
         .limit(limit)
         .offset(offset)
     )
+
     rows = result.fetchall()
 
     return [
@@ -1038,7 +1465,8 @@ async def get_audit_log(
     ]
 
 
-# ── PIN Management ─────────────────────────────────────────────────────────
+# ── PIN Management ────────────────────────────────────────────────────────────
+
 
 class ChangePinBody(BaseModel):
     current_pin: str
@@ -1052,15 +1480,29 @@ async def change_own_pin(
     db: AsyncSession = Depends(get_db),
 ):
     """Admin rotates their own login PIN."""
-    from app.core.security import verify_pin, hash_pin
+    from app.core.security import verify_pin
 
-    if not current_admin.pin_hash or not verify_pin(body.current_pin, current_admin.pin_hash):
-        raise HTTPException(status_code=401, detail="Current PIN is incorrect")
+    if (
+        not current_admin.pin_hash
+        or not verify_pin(body.current_pin, current_admin.pin_hash)
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Current PIN is incorrect",
+        )
 
     await db.execute(
-        update(User).where(User.id == current_admin.id).values(pin_hash=hash_pin(body.new_pin))
+        update(User)
+        .where(User.id == current_admin.id)
+        .values(pin_hash=hash_pin(body.new_pin))
     )
-    await log_admin_action(db, admin_id=current_admin.id, action="change_pin")
+
+    await log_admin_action(
+        db,
+        admin_id=current_admin.id,
+        action="change_pin",
+    )
+
     await db.commit()
 
     return {"message": "PIN updated"}

@@ -70,6 +70,10 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://kabale_user:kabale_password@db:5432/kabale_transport
       REDIS_URL: redis://redis:6379/0
+
+      volumes:
+        - ./firebase-service-account.json:/app/firebase-service-account.json:ro
+
     depends_on:
       db:
         condition: service_healthy
@@ -89,7 +93,10 @@ services:
       DATABASE_URL: postgresql+asyncpg://kabale_user:kabale_password@db:5432/kabale_transport
       REDIS_URL: redis://redis:6379/0
     depends_on:
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   # ── Celery Flower (Task Monitor - Dev Only) ───────────────────────────────────
   flower:

@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     DATABASE_POOL_SIZE: int = 20
     DATABASE_MAX_OVERFLOW: int = 10
     DATABASE_POOL_TIMEOUT: int = 30
+    DATABASE_SSL: bool = False
 
     # ── Redis ──────────────────────────────────────────────────────────────────
     REDIS_URL: str = "redis://localhost:6379/0"
@@ -58,30 +59,38 @@ class Settings(BaseSettings):
     ORS_BASE_URL: str = "https://api.openrouteservice.org/v2"
     ORS_API_KEY: str = ""
 
-    # ── Pricing ────────────────────────────────────────────────────────────────
-    PRICING_BASE_FEE_UGX: int = 1000
-    PRICING_RATE_PER_KM_UGX: int = 1200
-    PRICING_RATE_PER_MINUTE_UGX: int = 50
-    PRICING_MINIMUM_FARE_UGX: int = 2000
-    PRICING_COMMISSION_PERCENT: float = 10.0
-    DRIVER_MIN_WALLET_UGX: int = 3000   # auto-suspend below this
-    PLATFORM_ADMIN_PHONE: str = ""
-    SUPER_ADMIN_PHONE: str = ""   # this admin can create other admins      # phone of admin that receives all commissions
 
-    # ── File Storage (driver verification documents) ─────────────────────────────
+    # ── Pricing ───────────────────────────────────────────────────────────────
+    PRICING_BASE_FEE_UGX: int = 500
+    PRICING_RATE_PER_KM_UGX: int =400
+    PRICING_RATE_PER_MINUTE_UGX: int = 70
+    PRICING_MINIMUM_FARE_UGX: int = 1000
+    PRICING_COMMISSION_PERCENT: float = 15.0
+    DRIVER_MIN_WALLET_UGX: int = 3000
+
+    # Platform administrator receiving commissions
+    PLATFORM_ADMIN_PHONE: str = ""
+
+    # Super administrator authorised to create other administrators
+    SUPER_ADMIN_PHONE: str = ""
+
+
+    # ── File Storage ──────────────────────────────────────────────────────────
     STORAGE_PROVIDER: Literal["local", "s3"] = "local"
     STORAGE_LOCAL_PATH: str = "uploads"
-    STORAGE_S3_ENDPOINT_URL: str = ""    # e.g. https://kabale.fra1.digitaloceanspaces.com
+    STORAGE_S3_ENDPOINT_URL: str = ""
     STORAGE_S3_BUCKET: str = ""
     STORAGE_S3_ACCESS_KEY: str = ""
     STORAGE_S3_SECRET_KEY: str = ""
     STORAGE_S3_REGION: str = "fra1"
     STORAGE_MAX_UPLOAD_MB: int = 8
 
-    # Cloudinary (used when STORAGE_PROVIDER=cloudinary)
+    # Reserved Cloudinary credentials.
+    # Cloudinary is not an enabled STORAGE_PROVIDER option.
     CLOUDINARY_CLOUD_NAME: str = ""
     CLOUDINARY_API_KEY: str = ""
     CLOUDINARY_API_SECRET: str = ""
+
 
     # ── Firebase ───────────────────────────────────────────────────────────────
     FIREBASE_CREDENTIALS_PATH: str = "firebase-service-account.json"
@@ -94,18 +103,20 @@ class Settings(BaseSettings):
     PESAPAL_CALLBACK_URL: str = ""
 
     # ── MarzPay (Primary Mobile Money Collections & Disbursements) ─────────────
-    MARZPAY_BASE_URL: str = "https://wallet.wearemarz.com/api/v1" 
+    MARZPAY_BASE_URL: str = "https://wallet.wearemarz.com/api/v1"
     MARZPAY_API_KEY: str = ""
     MARZPAY_API_SECRET: str = ""
     MARZPAY_WEBHOOK_SECRET: str = ""
-    MARZPAY_CALLBACK_URL: str = ""  # e.g. https://otuuse.com
+    MARZPAY_CALLBACK_URL: str = ""
+
+
 
 
     # ── SMS ────────────────────────────────────────────────────────────────────
-    SMS_PROVIDER: str = "africastalking"
-    AFRICASTALKING_USERNAME: str = ""
-    AFRICASTALKING_API_KEY: str = ""
-    AFRICASTALKING_SENDER_ID: str = "KabaleTrans"
+    SMS_PROVIDER: str = "egosms"
+    EGOSMS_USERNAME: str = ""
+    EGOSMS_PASSWORD: str = ""
+    EGOSMS_SENDER_ID: str = ""
 
     # ── Dispatch ───────────────────────────────────────────────────────────────
     DISPATCH_MAX_DRIVER_SEARCH_RADIUS_KM: float = 5.0
@@ -126,6 +137,7 @@ class Settings(BaseSettings):
 
     # ── Sentry ─────────────────────────────────────────────────────────────────
     SENTRY_DSN: str = ""
+    
 
     @field_validator("APP_SECRET_KEY")
     @classmethod

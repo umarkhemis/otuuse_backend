@@ -25,32 +25,6 @@ logger = get_logger(__name__)
 _firebase_initialized = False
 
 
-# def init_firebase():
-#     """
-#     Initialise Firebase Admin SDK.
-
-#     Two credential strategies, tried in order:
-#     1. FIREBASE_CREDENTIALS_JSON env var  - used on Render and other cloud
-#        hosts where we can't guarantee a writable filesystem or commit secrets.
-#        Set this to the full contents of your service-account JSON file.
-#     2. FIREBASE_CREDENTIALS_PATH setting  - used locally (defaults to
-#        'firebase-service-account.json' in the project root).
-#     """
-#     global _firebase_initialized
-#     if not _firebase_initialized:
-#         try:
-#             creds_json = os.environ.get("FIREBASE_CREDENTIALS_JSON")
-#             if creds_json:
-#                 cred = credentials.Certificate(json.loads(creds_json))
-#             else:
-#                 cred = credentials.Certificate(settings.FIREBASE_CREDENTIALS_PATH)
-#             firebase_admin.initialize_app(cred)
-#             _firebase_initialized = True
-#             logger.info("firebase_initialized")
-#         except Exception as e:
-#             logger.error("firebase_init_failed", error=str(e))
-
-
 def init_firebase():
     global _firebase_initialized
     if not _firebase_initialized:
@@ -90,6 +64,14 @@ class NotificationService:
     ) -> None:
         if not tokens:
             return
+
+        if not _firebase_initialized:
+            init_firebase()
+
+        if not _firebase_initialized:
+            logger.error("fcm_skipped_firebase_not_initialized")
+            return
+
         try:
             message = messaging.MulticastMessage(
                 tokens=tokens,
@@ -228,6 +210,55 @@ class NotificationService:
                 body="A passenger has requested a delivery. Tap to review.",
                 data={"type": "new_delivery", "delivery_id": str(delivery_id)},
             )
+
+
+    async def notify_admin_delivery_message(
+        self,
+        delivery_id: UUID,
+        db: AsyncSession,
+    ):
+        """Notify admins when a passenger sends a message on an existing delivery."""
+        from app.models.models import UserRole
+
+        admin_result = await db.execute(
+            select(User).where(
+                User.role == UserRole.ADMIN,
+                User.is_active == True,
+            )
+        )
+        admins = admin_result.scalars().all()
+
+        for admin in admins:
+            tokens = await self._get_user_tokens(admin.id, db)
+            await self._send(
+                tokens=tokens,
+                title="New Delivery Message",
+                body="A passenger has sent a message about an existing delivery.",
+                data={
+                    "type": "delivery_message",
+                    "delivery_id": str(delivery_id),
+                },
+            )
+        
+
+    async def notify_passenger_delivery_message(
+        self,
+        passenger_id: UUID,
+        delivery_id: UUID,
+        db: AsyncSession,
+    ):
+        """Notify a passenger when an admin replies to their delivery."""
+        tokens = await self._get_user_tokens(passenger_id, db)
+
+        await self._send(
+            tokens=tokens,
+            title="Delivery Update",
+            body="The admin has replied to your delivery request.",
+            data={
+                "type": "delivery_message",
+                "delivery_id": str(delivery_id),
+            },
+        )
 
 
 # ── Singleton ──────────────────────────────────────────────────────────────────
